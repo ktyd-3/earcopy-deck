@@ -200,6 +200,7 @@ body{
 }
 .keybtn:hover{border-color:var(--muted-2);}
 .keybtn.active{background:var(--amber);color:#241a08;border-color:var(--amber);font-weight:700;}
+.keywarn{display:none;margin:6px 0;padding:10px;border-radius:8px;background:var(--amber);color:#241a08;font-weight:700;font-size:12px;line-height:1.5;cursor:pointer;border:0;width:100%;text-align:left;}
 .hint{font-size:10.5px;color:var(--muted-2);font-family:var(--font-mono);line-height:1.5;margin-top:2px;}
 
 /* ---------- audio settings ---------- */
@@ -398,6 +399,7 @@ body{
           <div class="val" id="ytCustomKeyVal">0</div>
         </div>
         <div class="msg" id="ytKeyMsg"></div>
+        <button class="keywarn" id="ytKeyWarn">🔇 まだ音が出ていません。<br>出力用ウィンドウの「▶ 開始」を押してください。<br>（ここを押すとそのウィンドウを前に出します）</button>
         <button class="usecur" id="ytKeyOff" style="display:none;">キー変更を終了（元の音に戻す）</button>
         <div class="hint">最初にキーを変えると「このタブを共有」の確認が出ます。<b>「タブの音声も共有する」をONにして共有</b>し、開いた小さい出力用ウィンドウの「開始」を押してください（Chrome / Edge / Brave）。出力用ウィンドウを閉じるとキー変更は終了します。</div>
       </div>
@@ -2431,7 +2433,7 @@ const KEY_WIN_HTML = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"
 <style>
 body{margin:0;background:#16181d;color:#e6e6e6;font:13px/1.6 system-ui,sans-serif;padding:14px;}
 b{color:#f2b33d;}
-button{display:none;width:100%;margin-top:10px;padding:12px;font-size:16px;font-weight:700;border:0;border-radius:8px;background:#f2b33d;color:#241a08;cursor:pointer;}
+button{display:none;width:100%;margin-top:10px;padding:22px 12px;font-size:20px;font-weight:700;border:0;border-radius:8px;background:#f2b33d;color:#241a08;cursor:pointer;}
 #st{margin-top:8px;color:#9aa0aa;}
 </style></head><body>
 <div><b>耳コピDeck</b> のキー変更した音はこのウィンドウから鳴ります。</div>
@@ -2442,7 +2444,7 @@ button{display:none;width:100%;margin-top:10px;padding:12px;font-size:16px;font-
 
 function openKeyWin(){
   if(ytKeyOutWin()) return keyEng.win;
-  const w = window.open('', 'earcopy_key_out', 'width=380,height=200');
+  const w = window.open('', 'earcopy_key_out', 'width=420,height=260');
   if(!w) return null;
   w.document.open();
   w.document.write(KEY_WIN_HTML);
@@ -2462,10 +2464,11 @@ function updateKeyWinUI(){
     if(go) go.style.display = (ytKeyActive() && !running) ? 'block' : 'none';
     if(stEl) stEl.textContent = !ytKeyActive() ? '準備中…' : running ? ('再生中 · キー ' + fmtSemi(ytSemitones)) : '';
   }
-  if(ytKeyActive()){
-    ytKeyMsg.textContent = running ? '' : '出力用ウィンドウの「▶ 開始」を押してください（ブラウザの仕様で、そのウィンドウでのクリックが必要です）。';
-  }
+  // まだ鳴らせない状態（出力用ウィンドウでのクリック待ち）だと、元の音だけ消えて無音になるので目立たせる
+  ytKeyWarn.style.display = (ytKeyActive() && !running) ? 'block' : 'none';
 }
+const ytKeyWarn = $('#ytKeyWarn');
+ytKeyWarn.addEventListener('click', ()=>{ const w = ytKeyOutWin(); if(w) w.focus(); });
 
 function fmtSemi(s){ return s > 0 ? '+' + s : String(s); }
 
