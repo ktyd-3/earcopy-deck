@@ -379,6 +379,30 @@ body{
       </div>
 
       <div class="block">
+        <h2>キー（ピッチ）</h2>
+        <div class="keygrid" id="ytKeyGrid">
+          <button class="keybtn" data-semi="-5">-5</button>
+          <button class="keybtn" data-semi="-4">-4</button>
+          <button class="keybtn" data-semi="-3">-3</button>
+          <button class="keybtn" data-semi="-2">-2</button>
+          <button class="keybtn" data-semi="-1">-1</button>
+          <button class="keybtn active" data-semi="0">0</button>
+          <button class="keybtn" data-semi="1">+1</button>
+          <button class="keybtn" data-semi="2">+2</button>
+          <button class="keybtn" data-semi="3">+3</button>
+          <button class="keybtn" data-semi="4">+4</button>
+          <button class="keybtn" data-semi="5">+5</button>
+        </div>
+        <div class="customrow">
+          <input type="range" id="ytCustomKey" min="-12" max="12" step="1" value="0">
+          <div class="val" id="ytCustomKeyVal">0</div>
+        </div>
+        <div class="msg" id="ytKeyMsg"></div>
+        <button class="usecur" id="ytKeyOff" style="display:none;">キー変更を終了（元の音に戻す）</button>
+        <div class="hint">最初にキーを変えると「このタブを共有」の確認が出ます。<b>「タブの音声も共有する」をONにして共有</b>し、開いた小さい出力用ウィンドウの「開始」を押してください（Chrome / Edge / Brave）。出力用ウィンドウを閉じるとキー変更は終了します。</div>
+      </div>
+
+      <div class="block">
         <h2>履歴</h2>
         <div class="list" id="historyList"><div class="empty-list">なし</div></div>
       </div>
@@ -623,8 +647,9 @@ body{
 </div>
 
 <script type="module">
-import { PitchShifter } from 'https://cdn.jsdelivr.net/npm/soundtouchjs@0.3.0/dist/soundtouch.js';
+import { PitchShifter, SoundTouch } from 'https://cdn.jsdelivr.net/npm/soundtouchjs@0.3.0/dist/soundtouch.js';
 window.PitchShifter = PitchShifter;
+window.SoundTouch = SoundTouch;
 </script>
 <script>
 /* ---------- storage ---------- */
@@ -697,6 +722,9 @@ let rafId = null;
 let dragging = false;
 let ytRef = null;       // ループ先頭へシーク後、先頭が鳴った時刻(AudioContext時間)を推定するための標本
 let ytLastWrap = 0;
+let ytSemitones = 0;    // YouTubeのキー（半音）。下の「YouTube のキー変更」を参照
+const keyEng = { win: null, stream: null, src: null, node: null, st: null, ibuf: null, obuf: null,
+                 primed: false, inFrames: 0, outFrames: 0, starting: false, stopping: false };
 
 const $ = sel => document.querySelector(sel);
 const msg = $('#msg');
@@ -878,7 +906,8 @@ function ytRefTick(t){
   if(t < startSec - 0.05 || t > Math.min(startSec + 2, endSec - 0.1)) return;
   const rate = player.getPlaybackRate ? player.getPlaybackRate() : 1;
   // getCurrentTime は更新が粗く遅れがちなので、推定値の最小(=最も新しい更新)を採用する
-  ytRef.samples.push(audioCtx.currentTime - (t - startSec) / rate);
+  // キー変更中はキャプチャ→ピッチ変更の処理ぶん実際に鳴るのが遅れる
+  ytRef.samples.push(audioCtx.currentTime - (t - startSec) / rate + ytKeyLatencySec());
   if(!ytRef.first) ytRef.first = performance.now();
   if(performance.now() - ytRef.first > 300){
     const ref = Math.min(...ytRef.samples);
@@ -1127,6 +1156,16 @@ function setMode(mode){
   if(isYt){ pauseAudioFile(); }
   else if(player && player.pauseVideo){ player.pauseVideo(); }
   onSourceChanged();
+  if(!isYt && afNeedsReload) reloadAudioFile(afNeedsReload);
+}
+async function reloadAudioFile(info){
+  afNeedsReload = null;
+  await loadAudioFile(info.file);
+  if(!shifter || afLastFile !== info.file) return;
+  afStartSec = info.start; afEndSec = info.end; afLoopOn = info.loopOn;
+  afStartInput.value = fmtTime(afStartSec); afEndInput.value = fmtTime(afEndSec);
+  afLoopToggle.checked = afLoopOn;
+  updateAfLoopUI();
 }
 tabYoutube.addEventListener('click', ()=> setMode('youtube'));
 tabAudio.addEventListener('click', ()=> setMode('audio'));
@@ -1157,6 +1196,7 @@ const afCustomKey = $('#afCustomKey');
 const afCustomKeyVal = $('#afCustomKeyVal');
 
 let audioCtx = null;
+let audioCtxWin = null;     // audioCtx を作ったウィンドウ（通常はこのページ、YouTubeキー変更中は出力用ウィンドウ）
 let shifter = null;
 let gainNode = null;
 let afPlaying = false;
@@ -1171,10 +1211,16 @@ let afRefPending = false;   // 次のオーディオ処理ブロックがルー�
 let afLead = 0;             // SoundTouch の先読み量(秒)。読み取り位置は実際に鳴っている位置よりこの分だけ先にある
 let afLeadProbe = false;
 const AF_BLOCK = 4096;
+let afLastFile = null;      // 出力先(AudioContext)を作り直したときに読み込み直すためのファイル
+let afNeedsReload = null;   // { file, start, end, loopOn } 音声ファイルモードに戻ったときに読み込み直す
 
 function ensureAudioCtx(){
   if(!audioCtx){
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    // YouTubeのキー変更中は、このタブの音がキャプチャに混ざらないよう出力用ウィンドウ側で音を鳴らす
+    const W = ytKeyOutWin() || window;
+    audioCtx = new (W.AudioContext || W.webkitAudioContext)({ latencyHint: 'interactive' });
+    audioCtxWin = W;
+    audioCtx.onstatechange = ()=>{ if(typeof updateKeyWinUI === 'function') updateKeyWinUI(); };
     applySink();
   }
   return audioCtx;
@@ -1222,6 +1268,8 @@ async function loadAudioFile(file){
     stopRecording();
     stopCompare();
     currentAfKey = key;
+    afLastFile = file;
+    afNeedsReload = false;
     const entry = getAfEntry(key, file.name);
     entry.name = file.name;
     entry.addedAt = Date.now();
@@ -1590,14 +1638,17 @@ const ytApi = {
   sourceName: ()=> currentId || '',
   loop: ()=> ({ start: startSec, end: endSec }),
   speed: ()=> (player && player.getPlaybackRate) ? player.getPlaybackRate() : 1,
-  semitones: ()=> 0,
+  semitones: ()=> ytKeyActive() ? ytSemitones : 0,
   setLoop(s, e){
     startSec = s; endSec = e;
     startInput.value = fmtTime(s); endInput.value = fmtTime(e);
     loopOn = true; loopToggle.checked = true;
     updateLoopUI();
   },
-  applyTake(t){ this.setLoop(t.loopStart, t.loopEnd); setRate(t.speed, false); },
+  applyTake(t){
+    this.setLoop(t.loopStart, t.loopEnd); setRate(t.speed, false);
+    if(ytKeyActive()) setYtSemitones(t.semitones || 0);
+  },
   playFromLoopStart(){ ytSeekLoopStart(); player.playVideo(); },
   pause(){ if(player && player.pauseVideo) player.pauseVideo(); }
 };
@@ -1764,7 +1815,8 @@ function ensureRecNode(){
   if(recNodePromise) return recNodePromise;
   recNodePromise = (async ()=>{
     const ctx = ensureAudioCtx();
-    const url = URL.createObjectURL(new Blob([REC_WORKLET], { type: 'application/javascript' }));
+    const W = ytKeyOutWin() || window;
+    const url = W.URL.createObjectURL(new W.Blob([REC_WORKLET], { type: 'application/javascript' }));
     await ctx.audioWorklet.addModule(url);
     recNode = new AudioWorkletNode(ctx, 'earcopy-rec', {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
@@ -2177,6 +2229,7 @@ function applyGains(at){
         if(mix) setParamAt(mix.srcPan.pan, pan, t);
       } else {
         ytSetVolume(g, t - now);
+        if(mix) setParamAt(mix.srcPan.pan, ytKeyActive() ? pan : 0, t);   // キー変更中は原曲も左右に振れる
       }
     } else if(mix){
       setParamAt(mix[k].gain.gain, g, t);
@@ -2256,7 +2309,7 @@ function renderSlots(){
   if(a && b && (a.speed !== b.speed || a.loopStart !== b.loopStart || a.loopEnd !== b.loopEnd)){
     warn.push('テイク1と2のループ範囲/速度が異なります（テイク1に合わせます）');
   }
-  if(cmp.mode === 'split' && currentMode === 'youtube') warn.push('YouTubeモードでは原曲を左に振れません（テイクのみ右）');
+  if(cmp.mode === 'split' && currentMode === 'youtube' && !ytKeyActive()) warn.push('YouTubeモードでは原曲を左に振れません（テイクのみ右）');
   $('#cmpHint').textContent = warn.length ? warn.join(' / ') : 'テイク一覧の「1」「2」で割り当て';
 }
 
@@ -2317,6 +2370,264 @@ function onSourceChanged(){
   applyGains();
   refreshTakes();
 }
+
+/* ================================================================
+   YouTube のキー変更
+   YouTube の音は埋め込みプレイヤー（別サイトの iframe）の中で鳴るため、ページから直接加工できない。
+   そこで「このタブの音声」を画面共有APIで取り込み（タブの元の音はスピーカーに出さない）、
+   SoundTouch でピッチを変えて、別の小さい「出力用ウィンドウ」から鳴らす。
+   このタブ自身から鳴らすとその音も取り込まれてしまう（ループ・二重化）ので、キー変更中は
+   テイク再生やクリック音などアプリの音もすべて出力用ウィンドウ側の AudioContext で鳴らす。
+   ================================================================ */
+const KEY_BUF = 2048;
+const ytKeyMsg = $('#ytKeyMsg');
+const ytKeyOffBtn = $('#ytKeyOff');
+const ytCustomKey = $('#ytCustomKey');
+const ytCustomKeyVal = $('#ytCustomKeyVal');
+
+function ytKeyOutWin(){ return (keyEng.win && !keyEng.win.closed) ? keyEng.win : null; }
+function ytKeyActive(){ return !!(keyEng.node && keyEng.stream); }
+function ytKeyLatencySec(){
+  if(!ytKeyActive() || !audioCtx || !keyEng.primed) return 0;
+  // SoundTouch 内部とバッファにたまっている量 + ScriptProcessor 1ブロック分
+  return Math.max(0, keyEng.inFrames - keyEng.outFrames + KEY_BUF) / audioCtx.sampleRate;
+}
+
+function keyProcess(e){
+  const st = keyEng.st;
+  const inp = e.inputBuffer, out = e.outputBuffer;
+  const n = inp.length;
+  const oL = out.getChannelData(0), oR = out.getChannelData(out.numberOfChannels > 1 ? 1 : 0);
+  if(!st){ oL.fill(0); oR.fill(0); return; }
+  const L = inp.getChannelData(0), R = inp.numberOfChannels > 1 ? inp.getChannelData(1) : L;
+  const ib = keyEng.ibuf, ob = keyEng.obuf;
+  for(let i = 0; i < n; i++){ ib[2*i] = L[i]; ib[2*i+1] = R[i]; }
+  st.inputBuffer.putSamples(ib, 0, n);
+  st.process();
+  keyEng.inFrames += n;
+  const fifo = st.outputBuffer;
+  if(!keyEng.primed){
+    // 途切れないよう、少し余裕がたまってから鳴らし始める
+    if(fifo.frameCount >= n * 2) keyEng.primed = true;
+    else { oL.fill(0); oR.fill(0); return; }
+  }
+  // たまりすぎたら（処理の遅れなど）古い分を捨てて遅延が伸びないようにする
+  if(fifo.frameCount > n * 6){
+    const drop = fifo.frameCount - n * 2;
+    fifo.receive(drop);
+    keyEng.outFrames += drop;
+  }
+  const k = Math.min(n, fifo.frameCount);
+  if(k > 0){
+    fifo.receiveSamples(ob, k);
+    for(let i = 0; i < k; i++){ oL[i] = ob[2*i]; oR[i] = ob[2*i+1]; }
+  }
+  for(let i = k; i < n; i++){ oL[i] = 0; oR[i] = 0; }
+  keyEng.outFrames += k;
+  if(k < n) keyEng.primed = false;
+}
+
+const KEY_WIN_HTML = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><title>耳コピDeck キー変更（出力用）</title>
+<style>
+body{margin:0;background:#16181d;color:#e6e6e6;font:13px/1.6 system-ui,sans-serif;padding:14px;}
+b{color:#f2b33d;}
+button{display:none;width:100%;margin-top:10px;padding:12px;font-size:16px;font-weight:700;border:0;border-radius:8px;background:#f2b33d;color:#241a08;cursor:pointer;}
+#st{margin-top:8px;color:#9aa0aa;}
+</style></head><body>
+<div><b>耳コピDeck</b> のキー変更した音はこのウィンドウから鳴ります。</div>
+<div>閉じるとキー変更が終了します（最小化はOK）。</div>
+<button id="go">▶ 開始（音を出す）</button>
+<div id="st"></div>
+</body></html>`;
+
+function openKeyWin(){
+  if(ytKeyOutWin()) return keyEng.win;
+  const w = window.open('', 'earcopy_key_out', 'width=380,height=200');
+  if(!w) return null;
+  w.document.open();
+  w.document.write(KEY_WIN_HTML);
+  w.document.close();
+  w.document.getElementById('go').addEventListener('click', ()=>{
+    if(audioCtx) audioCtx.resume().then(updateKeyWinUI, updateKeyWinUI);
+  });
+  keyEng.win = w;
+  return w;
+}
+
+function updateKeyWinUI(){
+  const w = ytKeyOutWin();
+  const running = !!(audioCtx && audioCtx.state === 'running');
+  if(w){
+    const go = w.document.getElementById('go'), stEl = w.document.getElementById('st');
+    if(go) go.style.display = (ytKeyActive() && !running) ? 'block' : 'none';
+    if(stEl) stEl.textContent = !ytKeyActive() ? '準備中…' : running ? ('再生中 · キー ' + fmtSemi(ytSemitones)) : '';
+  }
+  if(ytKeyActive()){
+    ytKeyMsg.textContent = running ? '' : '出力用ウィンドウの「▶ 開始」を押してください（ブラウザの仕様で、そのウィンドウでのクリックが必要です）。';
+  }
+}
+
+function fmtSemi(s){ return s > 0 ? '+' + s : String(s); }
+
+function updateYtKeyUI(){
+  document.querySelectorAll('#ytKeyGrid .keybtn').forEach(b=>{
+    b.classList.toggle('active', parseInt(b.dataset.semi, 10) === ytSemitones);
+  });
+  ytCustomKey.value = ytSemitones;
+  ytCustomKeyVal.textContent = fmtSemi(ytSemitones);
+  ytKeyOffBtn.style.display = (ytKeyActive() || keyEng.starting) ? '' : 'none';
+  renderSlots();
+  updateKeyWinUI();
+}
+
+function setYtSemitones(semi){
+  ytSemitones = Math.max(-12, Math.min(12, Math.round(semi)));
+  if(keyEng.st) keyEng.st.pitchSemitones = ytSemitones;
+  updateYtKeyUI();
+}
+
+/* audioCtx と、それにぶら下がるもの（録音入力・ミキサー・音声ファイルの再生）を作り直す準備 */
+async function resetAudioCtx(){
+  if(rec.active) await stopRecording();
+  stopCompare();
+  if(shifter){
+    if(afPlaying) pauseAudioFile();
+    if(afLastFile) afNeedsReload = { file: afLastFile, start: afStartSec, end: afEndSec, loopOn: afLoopOn };
+    try{ shifter.off(); shifter.disconnect(); }catch(e){}
+  }
+  shifter = null; gainNode = null; afPlaying = false; afPlayBtn.textContent = '▶';
+  closeInput();
+  if(recNode){ try{ recNode.port.onmessage = null; recNode.disconnect(); }catch(e){} }
+  recNode = null; recNodePromise = null; capture = null;
+  stopTakeVoices();
+  mix = null;
+  takeBufCache.clear();
+  if(audioCtx){
+    const c = audioCtx;
+    audioCtx = null; audioCtxWin = null;
+    try{ c.close().catch(()=>{}); }catch(e){}
+  }
+  if(currentMode === 'audio' && afNeedsReload) reloadAudioFile(afNeedsReload);
+}
+
+function startYtKey(semi){
+  if(keyEng.starting) return;
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia){
+    ytKeyMsg.textContent = 'このブラウザはYouTubeのキー変更に対応していません（PCの Chrome / Edge / Brave で使えます）。';
+    return;
+  }
+  if(!window.SoundTouch){
+    ytKeyMsg.textContent = 'ピッチ変更ライブラリの読み込みに失敗しました。通信環境を確認してページを再読み込みしてください。';
+    return;
+  }
+  keyEng.starting = true;
+  ytSemitones = Math.round(semi);
+  updateYtKeyUI();
+  ytKeyMsg.textContent = '共有の確認で「タブの音声も共有する」をONにして「共有」を押してください。';
+  let gdm;
+  try{
+    gdm = navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: { suppressLocalAudioPlayback: true, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      preferCurrentTab: true, selfBrowserSurface: 'include', surfaceSwitching: 'exclude',
+      systemAudio: 'exclude', monitorTypeSurfaces: 'exclude'
+    });
+  }catch(err){ gdm = Promise.reject(err); }
+  // ポップアップはクリック直後でないと開けないので、共有の確認と同時に開いておく
+  openKeyWin();
+  gdm.then(async stream => {
+    const at = stream.getAudioTracks()[0];
+    const vt = stream.getVideoTracks()[0];
+    const surface = vt && vt.getSettings ? vt.getSettings().displaySurface : null;
+    stream.getVideoTracks().forEach(t => t.stop());   // 映像は使わない
+    const fail = text => {
+      stream.getTracks().forEach(t => t.stop());
+      const w = keyEng.win; keyEng.win = null;
+      if(w && !w.closed) w.close();
+      ytSemitones = 0;
+      ytKeyMsg.textContent = text;
+    };
+    if(!at) return fail('タブの音声が共有されませんでした。もう一度キーを押し、「タブの音声も共有する」をONにして共有してください。');
+    if(surface && surface !== 'browser') return fail('このタブ（耳コピDeck）を選んで共有してください。');
+    if(!ytKeyOutWin()) return fail('出力用ウィンドウを開けませんでした。このサイトのポップアップを許可して、もう一度キーを押してください。');
+
+    // アプリの音をすべて出力用ウィンドウ側へ移す
+    if(audioCtx && audioCtxWin !== keyEng.win) await resetAudioCtx();
+    const ctx = ensureAudioCtx();
+    const st = new window.SoundTouch();
+    st.tempo = 1;
+    st.pitchSemitones = ytSemitones;
+    keyEng.st = st;
+    keyEng.ibuf = new Float32Array(KEY_BUF * 2);
+    keyEng.obuf = new Float32Array(KEY_BUF * 2);
+    keyEng.primed = false; keyEng.inFrames = 0; keyEng.outFrames = 0;
+    let src;
+    try{ src = ctx.createMediaStreamSource(stream); }
+    catch(e){ src = ctx.createMediaStreamSource(new keyEng.win.MediaStream([at])); }
+    const node = ctx.createScriptProcessor(KEY_BUF, 2, 2);
+    node.onaudioprocess = keyProcess;
+    src.connect(node);
+    node.connect(ensureMixer().srcPan);
+    keyEng.stream = stream; keyEng.src = src; keyEng.node = node;
+    at.addEventListener('ended', ()=> stopYtKey('タブの共有が停止されたため、キー変更を終了しました。'));
+    ytKeyMsg.textContent = '';
+    // 出力用ウィンドウでまだクリックしていないと resume() は保留されたままになるので待たない
+    ctx.resume().then(updateKeyWinUI, ()=>{});
+    applyGains();
+    updateYtKeyUI();
+    if(ctx.state !== 'running' && keyEng.win) keyEng.win.focus();
+  }, err => {
+    const w = keyEng.win; keyEng.win = null;
+    if(w && !w.closed) w.close();
+    ytSemitones = 0;
+    ytKeyMsg.textContent = (err && err.name === 'NotAllowedError')
+      ? '共有がキャンセルされたため、キーは変更していません。'
+      : 'タブの音声を取り込めませんでした: ' + (err && err.message || err);
+  }).finally(()=>{
+    keyEng.starting = false;
+    updateYtKeyUI();
+  });
+}
+
+async function stopYtKey(note){
+  if(keyEng.stopping || keyEng.starting) return;
+  if(!keyEng.stream && !keyEng.win) return;
+  keyEng.stopping = true;
+  const stream = keyEng.stream, w = keyEng.win;
+  keyEng.stream = null; keyEng.win = null;
+  if(stream) stream.getTracks().forEach(t => t.stop());   // 共有を止めると YouTube の音がそのまま鳴るようになる
+  try{ if(keyEng.src) keyEng.src.disconnect(); if(keyEng.node){ keyEng.node.onaudioprocess = null; keyEng.node.disconnect(); } }catch(e){}
+  keyEng.src = null; keyEng.node = null; keyEng.st = null;
+  if(audioCtxWin && audioCtxWin === w) await resetAudioCtx();   // アプリの音をこのページに戻す
+  if(w && !w.closed) w.close();
+  ytSemitones = 0;
+  keyEng.stopping = false;
+  updateYtKeyUI();
+  applyGains();
+  ytKeyMsg.textContent = note || '';
+}
+
+function requestYtKey(semi){
+  semi = Math.round(semi);
+  if(ytKeyActive()){ setYtSemitones(semi); return; }
+  if(semi === 0){ setYtSemitones(0); return; }
+  startYtKey(semi);
+}
+document.querySelectorAll('#ytKeyGrid .keybtn').forEach(b=>{
+  b.addEventListener('click', ()=> requestYtKey(parseInt(b.dataset.semi, 10)));
+});
+ytCustomKey.addEventListener('input', ()=>{ ytCustomKeyVal.textContent = fmtSemi(parseInt(ytCustomKey.value, 10)); });
+ytCustomKey.addEventListener('change', ()=> requestYtKey(parseInt(ytCustomKey.value, 10)));
+ytKeyOffBtn.addEventListener('click', ()=> stopYtKey(''));
+
+// 出力用ウィンドウが閉じられたら終了する
+setInterval(()=>{
+  if(keyEng.win && keyEng.win.closed && !keyEng.starting) stopYtKey('出力用ウィンドウが閉じられたため、キー変更を終了しました。');
+}, 1000);
+window.addEventListener('pagehide', ()=>{
+  if(keyEng.stream) keyEng.stream.getTracks().forEach(t => t.stop());
+  if(keyEng.win && !keyEng.win.closed) keyEng.win.close();
+});
 </script>
 </body>
 </html>
